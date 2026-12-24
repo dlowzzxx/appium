@@ -78,6 +78,7 @@ jobs:
           NODE_VERSIONS: ${{ needs.prepare_matrix.outputs.versions }}
         run: |
           targets='[]'
+          grouped='[]'
           for package_dir in packages/*/; do
             package_json="${package_dir}package.json"
             if [[ -f "$package_json" ]]; then
@@ -97,19 +98,24 @@ jobs:
                 # Use the directory path without packages/ prefix (remove trailing slash)
                 package_name="${package_dir%/}"
                 package_name="${package_name#packages/}"
-                # Packages with a test:e2e:shards script print a JSON array of shard names
-                shards='[""]'
+                # Packages with a test:e2e:shards script print a JSON array of shard names and get a job per shard.
+                # The tests of the other packages are much faster than the setup, so these packages share a job.
                 if node -e "process.exit(require('./$package_json').scripts?.['test:e2e:shards'] ? 0 : 1)"; then
                   shards=$(cd "$package_dir" && npm run --silent test:e2e:shards)
+                  targets=$(jq -c --arg pkg "$package_name" --argjson shards "$shards" \
+                    '. + [$shards[] | {name: "\($pkg) [\(.)]", packages: [$pkg], shard: .}]' \
+                    <<< "$targets")
+                else
+                  grouped=$(jq -c --arg pkg "$package_name" '. + [$pkg]' <<< "$grouped")
                 fi
-                targets=$(jq -c --arg pkg "$package_name" --argjson shards "$shards" \
-                  '. + [$shards[] | {package_dir: $pkg, shard: ., name: (if . == "" then $pkg else "\($pkg) [\(.)]" end)}]' \
-                  <<< "$targets")
               fi
             fi
           done
+          targets=$(jq -c --argjson grouped "$grouped" \
+            'if $grouped == [] then . else . + [{name: "other packages", packages: $grouped, shard: ""}] end' \
+            <<< "$targets")
           echo "Found e2e targets:"
-          echo "$targets" | jq -r '.[].name' | sed 's/^/  - /'
+          echo "$targets" | jq -r '.[] | "\(.name): \(.packages | join(", "))"' | sed 's/^/  - /'
           # All LTS versions of Node.js on Linux, the newest one on Windows
           matrix=$(jq -c --argjson versions "$NODE_VERSIONS" '
             [.[] as $target
@@ -199,20 +205,31 @@ jobs:
           run-build: 'true'
           socket-firewall: 'false'
       - name: Set up Python for docutils
-        if: matrix.target.package_dir == 'docutils'
+        if: contains(matrix.target.packages, 'docutils')
         uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.15'
           cache: pip
           cache-dependency-path: packages/docutils/requirements.txt
       - name: Install MkDocs for docutils
-        if: matrix.target.package_dir == 'docutils'
+        if: contains(matrix.target.packages, 'docutils')
         run: python -m pip install -r packages/docutils/requirements.txt
       - name: Run E2E tests for ${{ matrix.target.name }}
+        env:
+          E2E_PACKAGES: ${{ join(matrix.target.packages, ' ') }}
+          E2E_SHARD: ${{ matrix.target.shard }}
+        # Runs all packages of the target, even if the tests of some of them fail
         run: |
-          set -o pipefail
-          cd "packages/${{ matrix.target.package_dir }}"
-          npm run test:e2e -- ${{ matrix.target.shard }}
+          failed=()
+          for package_name in $E2E_PACKAGES; do
+            echo "::group::$package_name"
+            (cd "packages/$package_name" && npm run test:e2e -- $E2E_SHARD) || failed+=("$package_name")
+            echo "::endgroup::"
+          done
+          for package_name in "${failed[@]}"; do
+            echo "::error::E2E tests of $package_name failed"
+          done
+          (( ${#failed[@]} == 0 ))
 
   lint:
     name: Lint
